@@ -3,6 +3,8 @@ package com.gmr.rfidh907;
 import android.app.Activity;
 import android.app.AlertDialog;
 import android.content.BroadcastReceiver;
+import android.content.ClipData;
+import android.content.ClipboardManager;
 import android.content.ContentValues;
 import android.content.Context;
 import android.content.Intent;
@@ -19,7 +21,9 @@ import android.os.Environment;
 import android.os.Handler;
 import android.os.Looper;
 import android.provider.MediaStore;
+import android.text.Editable;
 import android.text.InputType;
+import android.text.TextWatcher;
 import android.view.Gravity;
 import android.view.KeyEvent;
 import android.view.View;
@@ -94,6 +98,16 @@ public class MainActivity extends Activity {
     private String wPrevNorm = "";
     private volatile String wMsg = "";
     private volatile int wMsgColor = Color.DKGRAY;
+    // single write
+    private boolean wSingle = false;
+    private List<Uhf.Tag> sFound = new ArrayList<>();
+    private String sSel = null;
+    private String sLastValue = "";
+    private volatile String sMsg = "";
+    private volatile int sMsgColor = Color.DKGRAY;
+    private volatile boolean sBusy = false;
+    // scan rows -> epcs (for tap/long-press)
+    private List<List<String>> scanRowEpcs = new ArrayList<>();
     // reset
     private final Set<String> rDone = new HashSet<>();
     private int rCount = 0;
@@ -113,7 +127,12 @@ public class MainActivity extends Activity {
     private RowAdapter scanAdapter, vAdapter, wAdapter, rAdapter;
     private ListView vListView, wListView;
     private EditText vExpectedEdit, wCopiesEdit, wPowerEdit, rPowerEdit, readPowerEdit, writePowerEdit;
-    private CheckBox wNoDashBox, rTextOnlyBox, vFollowBox;
+    private CheckBox wNoDashBox, rTextOnlyBox, vFollowBox, sHexBox;
+    private Button wModeSingle, wModeBatch, sWriteBtn;
+    private View wBatchPanel, wSinglePanel;
+    private EditText sValueEdit, sCopyEdit;
+    private TextView sSelView, sMsgView;
+    private RowAdapter sAdapter;
 
     private static final int REQ_VERIFY = 11, REQ_WRITE = 12;
     private static final int GREEN = 0xFF16A34A, ORANGE = 0xFFD97706, GRAY = 0xFF6B7280, RED = 0xFFDC2626, PURPLE = 0xFF8B5CF6, BLUE = 0xFF2563EB;
@@ -124,6 +143,7 @@ public class MainActivity extends Activity {
         prefs = getSharedPreferences("rfid", MODE_PRIVATE);
         try { tone = new ToneGenerator(AudioManager.STREAM_MUSIC, 90); } catch (Throwable ignored) {}
         loadState();
+        wSingle = prefs.getBoolean("wSingle", false);
         buildUi();
         showTab(prefs.getInt("tab", 0));
         status("กำลังเปิดโมดูล UHF...", GRAY);
@@ -183,6 +203,7 @@ public class MainActivity extends Activity {
     private void toggleCurrent() {
         Mode want = tab == 0 ? Mode.SCAN : tab == 1 ? Mode.VERIFY : tab == 2 ? Mode.WRITE : tab == 3 ? Mode.RESET : Mode.IDLE;
         if (want == Mode.IDLE) return;
+        if (want == Mode.WRITE && wSingle) { findTags(); return; }
         if (mode == want) stopMode(); else startMode(want);
     }
 
@@ -414,15 +435,18 @@ public class MainActivity extends Activity {
         scanBtn = button("เริ่มสแกน", v -> { if (mode == Mode.SCAN) stopMode(); else startMode(Mode.SCAN); });
         r.addView(scanBtn, weight());
         r.addView(button("ล้าง", v -> { synchronized (lock) { scanTags.clear(); } render(); }), weight());
-        r.addView(button("ส่งออก CSV", v -> exportScan()), weight());
+        r.addView(button("คัดลอกทั้งหมด", v -> copyAllScan()), weight());
+        r.addView(button("CSV", v -> exportScan()));
         p.addView(r);
         scanInfo = text("", 14, true);
         p.addView(scanInfo);
         scanAdapter = new RowAdapter();
         ListView lv = new ListView(this);
         lv.setAdapter(scanAdapter);
+        lv.setOnItemClickListener((parent, view, pos, id) -> copy(((Row) scanAdapter.getItem(pos)).title));
+        lv.setOnItemLongClickListener((parent, view, pos, id) -> { scanMenu(pos); return true; });
         p.addView(lv, fill());
-        p.addView(text("ปุ่มยิงข้างเครื่อง = เริ่ม/หยุด", 11, false));
+        p.addView(text("แตะแถว = คัดลอกข้อความ · กดค้าง = เมนู (คัดลอก EPC / เขียนแท็กนี้) · ปุ่มยิง = เริ่ม/หยุด", 11, false));
         return p;
     }
 
@@ -461,12 +485,97 @@ public class MainActivity extends Activity {
         vAdapter = new RowAdapter();
         vListView = new ListView(this);
         vListView.setAdapter(vAdapter);
+        vListView.setOnItemClickListener((parent, view, pos, id) -> copy(((Row) vAdapter.getItem(pos)).title));
         p.addView(vListView, fill());
         return p;
     }
 
     private View buildWrite() {
-        LinearLayout p = panel();
+        LinearLayout outer = panel();
+        LinearLayout m = row();
+        wModeSingle = button("เขียนเดี่ยว", v -> setWriteMode(true));
+        wModeBatch = button("เขียนกลุ่ม (จากรายการ)", v -> setWriteMode(false));
+        m.addView(wModeSingle, weight());
+        m.addView(wModeBatch, weight());
+        outer.addView(m);
+        LinearLayout pw = row();
+        pw.addView(text("กำลังเขียน", 13, false));
+        wPowerEdit = number(writePower);
+        pw.addView(wPowerEdit);
+        pw.addView(text("dBm", 13, false));
+        wNoDashBox = new CheckBox(this);
+        wNoDashBox.setText("ตัดขีด -");
+        wNoDashBox.setChecked(wNoDash);
+        pw.addView(wNoDashBox);
+        outer.addView(pw);
+        FrameLayout body = new FrameLayout(this);
+        wSinglePanel = buildSingle();
+        wBatchPanel = buildBatch();
+        body.addView(wSinglePanel);
+        body.addView(wBatchPanel);
+        outer.addView(body, fill());
+        return outer;
+    }
+
+    private void setWriteMode(boolean single) {
+        if (mode == Mode.WRITE) stopMode();
+        wSingle = single;
+        prefs.edit().putBoolean("wSingle", single).apply();
+        render();
+    }
+
+    private View buildSingle() {
+        LinearLayout p = new LinearLayout(this);
+        p.setOrientation(LinearLayout.VERTICAL);
+        LinearLayout r1 = row();
+        r1.addView(button("สแกนหาแท็ก", v -> findTags()), weight());
+        p.addView(r1);
+        sSelView = text("ยังไม่ได้เลือกแท็ก", 14, true);
+        p.addView(sSelView);
+        sValueEdit = new EditText(this);
+        sValueEdit.setHint("ข้อความที่จะเขียน เช่น P703-RSB-028");
+        sValueEdit.setSingleLine(true);
+        sValueEdit.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_CAP_CHARACTERS | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
+        sValueEdit.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
+        sValueEdit.setTextSize(20);
+        sValueEdit.addTextChangedListener(new TextWatcher() {
+            @Override public void beforeTextChanged(CharSequence c, int a, int b, int d) {}
+            @Override public void onTextChanged(CharSequence c, int a, int b, int d) {}
+            @Override public void afterTextChanged(Editable e) {
+                // new value -> start again at tag 1 of its pair
+                if (sCopyEdit != null && !e.toString().trim().equals(sLastValue)) sCopyEdit.setText("1");
+            }
+        });
+        p.addView(sValueEdit);
+        LinearLayout r2 = row();
+        r2.addView(text("แท็กที่", 13, false));
+        sCopyEdit = number(1);
+        r2.addView(sCopyEdit);
+        sHexBox = new CheckBox(this);
+        sHexBox.setText("เขียนเป็น HEX ดิบ");
+        r2.addView(sHexBox);
+        p.addView(r2);
+        sWriteBtn = button("เขียน", v -> writeSingle());
+        sWriteBtn.setTextSize(18);
+        p.addView(sWriteBtn);
+        sMsgView = text("", 15, true);
+        p.addView(sMsgView);
+        p.addView(text("แท็กที่ 1, 2 = ค่าเดียวกันแต่ EPC ไม่ซ้ำ (เลขนับขึ้นเองหลังเขียน) · ปุ่มยิง = สแกนหา", 11, false));
+        sAdapter = new RowAdapter();
+        ListView lv = new ListView(this);
+        lv.setAdapter(sAdapter);
+        lv.setOnItemClickListener((parent, view, pos, id) -> {
+            synchronized (lock) { if (pos < sFound.size()) sSel = sFound.get(pos).epc; }
+            render();
+        });
+        lv.setOnItemLongClickListener((parent, view, pos, id) -> { copy(((Row) sAdapter.getItem(pos)).title); return true; });
+        p.addView(lv, fill());
+        return p;
+    }
+
+    private View buildBatch() {
+        LinearLayout p = new LinearLayout(this);
+        p.setOrientation(LinearLayout.VERTICAL);
         LinearLayout r1 = row();
         r1.addView(button("โหลดไฟล์ (xlsx/csv)", v -> pickFile(REQ_WRITE)), weight());
         r1.addView(button("วางข้อความ", v -> pasteList(REQ_WRITE)), weight());
@@ -475,15 +584,7 @@ public class MainActivity extends Activity {
         r2.addView(text("แท็กต่อค่า", 13, false));
         wCopiesEdit = number(wCopies);
         r2.addView(wCopiesEdit);
-        r2.addView(text(" กำลังเขียน", 13, false));
-        wPowerEdit = number(writePower);
-        r2.addView(wPowerEdit);
-        r2.addView(text("dBm", 13, false));
         p.addView(r2);
-        wNoDashBox = new CheckBox(this);
-        wNoDashBox.setText("ตัดขีด - ออก (แท็ก 96 bit / 12 ตัว)");
-        wNoDashBox.setChecked(wNoDash);
-        p.addView(wNoDashBox);
         wValue = text("-", 28, true);
         wValue.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
         p.addView(wValue);
@@ -607,11 +708,13 @@ public class MainActivity extends Activity {
     private void renderScan() {
         // group by label: the 2 tags of a pair show as one value
         LinkedHashMap<String, int[]> groups = new LinkedHashMap<>();   // label -> {tags, reads, bestRssi}
+        LinkedHashMap<String, List<String>> epcs = new LinkedHashMap<>();
         synchronized (lock) {
             for (Map.Entry<String, Seen> e : scanTags.entrySet()) {
                 String l = Txt.label(e.getKey());
                 int[] g = groups.get(l);
-                if (g == null) { g = new int[]{0, 0, -999}; groups.put(l, g); }
+                if (g == null) { g = new int[]{0, 0, -999}; groups.put(l, g); epcs.put(l, new ArrayList<>()); }
+                epcs.get(l).add(e.getKey());
                 g[0]++; g[1] += e.getValue().reads; g[2] = Math.max(g[2], e.getValue().rssi);
             }
         }
@@ -623,6 +726,7 @@ public class MainActivity extends Activity {
             rows.add(new Row(e.getKey(), (g[0] > 1 ? g[0] + " แท็ก · " : "") + "อ่าน " + g[1] + " ครั้ง · RSSI " + g[2], Color.BLACK, false));
         }
         scanInfo.setText(groups.size() + " ค่า · " + tags + " แท็ก");
+        scanRowEpcs = new ArrayList<>(epcs.values());
         scanAdapter.set(rows);
     }
 
@@ -704,6 +808,13 @@ public class MainActivity extends Activity {
     private int lastScrolled = -1;
 
     private void renderWrite() {
+        wModeSingle.setBackgroundColor(wSingle ? BLUE : 0xFFE5E7EB);
+        wModeSingle.setTextColor(wSingle ? Color.WHITE : Color.BLACK);
+        wModeBatch.setBackgroundColor(!wSingle ? BLUE : 0xFFE5E7EB);
+        wModeBatch.setTextColor(!wSingle ? Color.WHITE : Color.BLACK);
+        wSinglePanel.setVisibility(wSingle ? View.VISIBLE : View.GONE);
+        wBatchPanel.setVisibility(wSingle ? View.GONE : View.VISIBLE);
+        if (wSingle) { renderSingle(); return; }
         List<Row> rows = new ArrayList<>();
         Item cur = null;
         int doneValues = 0;
@@ -724,6 +835,150 @@ public class MainActivity extends Activity {
         wProgress.setText(doneValues + " / " + wList.size());
         wMsgView.setText(wMsg);
         wMsgView.setTextColor(wMsgColor);
+    }
+
+    private void renderSingle() {
+        List<Row> rows = new ArrayList<>();
+        String sel;
+        synchronized (lock) {
+            sel = sSel;
+            for (Uhf.Tag t : sFound) {
+                String txt = Txt.text(t.epc);
+                rows.add(new Row(txt.isEmpty() ? "(ไม่มีข้อความ)" : txt, t.epc + " · RSSI " + t.rssi, Color.DKGRAY, t.epc.equals(sel)));
+            }
+        }
+        sAdapter.set(rows);
+        sSelView.setText(sel == null ? "ยังไม่ได้เลือกแท็ก - กด สแกนหาแท็ก" : "แท็กที่เลือก: " + Txt.label(sel));
+        sMsgView.setText(sMsg);
+        sMsgView.setTextColor(sMsgColor);
+        sWriteBtn.setEnabled(!sBusy);
+        sWriteBtn.setBackgroundColor(sBusy ? GRAY : GREEN);
+        sWriteBtn.setTextColor(Color.WHITE);
+    }
+
+    private void smsg(String s, int color) { sMsg = s; sMsgColor = color; ui.post(this::render); }
+
+    private void findTags() {
+        if (sBusy) return;
+        if (mode != Mode.IDLE) stopMode();
+        readEdits();
+        sBusy = true;
+        smsg("กำลังหาแท็ก...", Color.DKGRAY);
+        worker.submit(() -> {
+            try {
+                if (!uhf.open()) { smsg("เปิดโมดูลไม่ได้: " + uhf.error, RED); return; }
+                uhf.power(writePower, writePower);
+                LinkedHashMap<String, Uhf.Tag> all = new LinkedHashMap<>();
+                for (int i = 0; i < 4; i++) for (Uhf.Tag t : uhf.inventory(150).values()) {
+                    Uhf.Tag o = all.get(t.epc);
+                    if (o == null) all.put(t.epc, t); else { o.reads += t.reads; o.rssi = Math.max(o.rssi, t.rssi); }
+                }
+                List<Uhf.Tag> l = new ArrayList<>(all.values());
+                l.sort((a, b) -> b.rssi - a.rssi);
+                synchronized (lock) {
+                    sFound = l;
+                    if (sSel == null || !all.containsKey(sSel)) sSel = l.isEmpty() ? null : l.get(0).epc;
+                }
+                if (l.isEmpty()) { smsg("ไม่เจอแท็ก - เอาเข้าใกล้หัว หรือเพิ่มกำลังเขียน", RED); beep(ToneGenerator.TONE_PROP_NACK, 150); }
+                else { smsg("เจอ " + l.size() + " แท็ก" + (l.size() > 1 ? " - แตะเลือกแท็กที่จะเขียน (แรงสุดอยู่บน)" : ""), Color.DKGRAY); beep(ToneGenerator.TONE_PROP_BEEP, 60); }
+            } finally { sBusy = false; ui.post(this::render); }
+        });
+    }
+
+    private void writeSingle() {
+        if (sBusy) return;
+        readEdits();
+        final String old;
+        synchronized (lock) { old = sSel; }
+        if (old == null) { toast("สแกนหาแท็ก แล้วเลือกก่อน"); return; }
+        String v = sValueEdit.getText().toString().trim();
+        final boolean raw = sHexBox.isChecked();
+        final int copyNo = clamp(intOf(sCopyEdit, 1), 1, 255);
+        final String hex;
+        if (raw) {
+            hex = v.replaceAll("\\s", "").toUpperCase(Locale.US);
+            if (!hex.matches("[0-9A-F]+") || hex.length() % 4 != 0 || hex.length() > 64) { toast("HEX ต้องเป็น 0-9 A-F ยาวทีละ 4 ตัว (สูงสุด 64)"); return; }
+        } else {
+            if (v.isEmpty()) { toast("ใส่ข้อความก่อน"); return; }
+            if (!Txt.printable(v)) { toast("ใช้ได้แค่ A-Z 0-9 และสัญลักษณ์ภาษาอังกฤษ"); return; }
+            hex = Txt.epcFor(v, copyNo, wNoDash);
+            if (hex.length() > 64) { toast("ข้อความยาวเกิน (สูงสุดประมาณ 30 ตัวอักษร)"); return; }
+        }
+        if (mode != Mode.IDLE) stopMode();
+        sBusy = true;
+        smsg("กำลังเขียน...", Color.DKGRAY);
+        worker.submit(() -> {
+            try {
+                if (!uhf.open()) { smsg("เปิดโมดูลไม่ได้: " + uhf.error, RED); return; }
+                uhf.power(writePower, writePower);
+                boolean ok = uhf.writeEpc(old, hex);
+                Map<String, Uhf.Tag> after = uhf.inventory(200);
+                if (!ok) ok = after.containsKey(hex) && !after.containsKey(old);
+                if (ok) {
+                    synchronized (lock) {
+                        List<Uhf.Tag> l = new ArrayList<>();
+                        for (Uhf.Tag t : sFound) l.add(t.epc.equals(old) ? retag(t, hex) : t);
+                        sFound = l;
+                        sSel = hex;
+                    }
+                    beep(ToneGenerator.TONE_PROP_BEEP2, 150);
+                    smsg("✓ เขียนแล้ว: " + Txt.label(hex) + (raw ? "" : "  (แท็กที่ " + copyNo + ")"), GREEN);
+                    if (!raw) ui.post(() -> { sLastValue = v; sCopyEdit.setText(String.valueOf(copyNo + 1)); });
+                } else {
+                    beep(ToneGenerator.TONE_PROP_NACK, 200);
+                    smsg("✗ เขียนไม่ผ่าน (" + uhf.error + ") - ถือแท็กนิ่งๆ ใกล้หัว แล้วกดใหม่", RED);
+                }
+            } finally { sBusy = false; ui.post(this::render); }
+        });
+    }
+
+    private static Uhf.Tag retag(Uhf.Tag t, String epc) { Uhf.Tag n = new Uhf.Tag(epc); n.rssi = t.rssi; n.reads = t.reads; return n; }
+
+    // ------------------------------------------------------------ copy --
+    private void copy(String s) {
+        ClipboardManager cm = (ClipboardManager) getSystemService(CLIPBOARD_SERVICE);
+        cm.setPrimaryClip(ClipData.newPlainText("rfid", s));
+        Toast.makeText(this, "คัดลอกแล้ว: " + (s.length() > 40 ? s.substring(0, 40) + "…" : s), Toast.LENGTH_SHORT).show();
+    }
+
+    private void copyAllScan() {
+        StringBuilder b = new StringBuilder();
+        for (int i = 0; i < scanAdapter.getCount(); i++) b.append(((Row) scanAdapter.getItem(i)).title).append('\n');
+        if (b.length() == 0) { toast("ยังไม่มีแท็ก"); return; }
+        copy(b.toString().trim());
+    }
+
+    private void scanMenu(int pos) {
+        if (pos >= scanRowEpcs.size()) return;
+        final String title = ((Row) scanAdapter.getItem(pos)).title;
+        final List<String> epcs = new ArrayList<>(scanRowEpcs.get(pos));
+        List<String> items = new ArrayList<>();
+        items.add("คัดลอกข้อความ");
+        items.add("คัดลอก EPC");
+        for (String e : epcs) items.add("เขียนแท็กนี้ใหม่: " + e);
+        new AlertDialog.Builder(this).setTitle(title).setItems(items.toArray(new String[0]), (d, w) -> {
+            if (w == 0) copy(title);
+            else if (w == 1) copy(String.join("\n", epcs));
+            else {
+                String epc = epcs.get(w - 2);
+                stopMode();
+                synchronized (lock) {
+                    Uhf.Tag t = new Uhf.Tag(epc);
+                    Seen s = scanTags.get(epc);
+                    if (s != null) { t.rssi = s.rssi; t.reads = s.reads; }
+                    sFound = new ArrayList<>();
+                    sFound.add(t);
+                    sSel = epc;
+                }
+                wSingle = true;
+                prefs.edit().putBoolean("wSingle", true).apply();
+                String txt = Txt.text(epc);
+                showTab(2);
+                sValueEdit.setText(txt);
+                sValueEdit.setSelection(txt.length());
+                smsg("แก้ข้อความ แล้วกด เขียน", Color.DKGRAY);
+            }
+        }).show();
     }
 
     private String label(String v) { return wNoDash ? v.replace("-", "") : v; }
