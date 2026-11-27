@@ -1,0 +1,30 @@
+plugins {
+    id 'com.android.application'
+}
+
+android {
+    namespace 'com.gmr.rfidh907'
+    compileSdk 34
+
+    defaultConfig {
+        applicationId 'com.gmr.rfidh907'
+        minSdk 26
+        // 29 = Android 10 (the CF-H907): no package-visibility limits, legacy storage allowed
+        targetSdk 29
+        versionCode 1
+        versionName '0.1-probe'
+    }
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+    lint {
+        abortOnError false
+        checkReleaseBuilds false
+    }
+}
+
+dependencies {
+    // Chafon SDK (from the MIT-licensed chafon_h103_rfid plugin): serial/UART + command builder
+    implementation files('libs/cf-sdk-v1.0.0.aar')
+}
