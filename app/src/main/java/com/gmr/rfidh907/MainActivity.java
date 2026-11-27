@@ -1,10 +1,17 @@
 package com.gmr.rfidh907;
 
 import android.app.Activity;
+import android.app.AlertDialog;
+import android.content.BroadcastReceiver;
 import android.content.ContentValues;
-import android.content.pm.ApplicationInfo;
-import android.content.pm.PackageManager;
+import android.content.Context;
+import android.content.Intent;
+import android.content.IntentFilter;
+import android.content.SharedPreferences;
+import android.graphics.Color;
 import android.graphics.Typeface;
+import android.media.AudioManager;
+import android.media.ToneGenerator;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
@@ -12,326 +19,1043 @@ import android.os.Environment;
 import android.os.Handler;
 import android.os.Looper;
 import android.provider.MediaStore;
+import android.text.InputType;
+import android.view.Gravity;
+import android.view.KeyEvent;
+import android.view.View;
 import android.view.ViewGroup;
+import android.widget.BaseAdapter;
 import android.widget.Button;
+import android.widget.CheckBox;
+import android.widget.EditText;
+import android.widget.FrameLayout;
+import android.widget.HorizontalScrollView;
 import android.widget.LinearLayout;
-import android.widget.ScrollView;
+import android.widget.ListView;
+import android.widget.RadioButton;
+import android.widget.RadioGroup;
 import android.widget.TextView;
+import android.widget.Toast;
 
-import com.cf.serial.CfSerial;
-import com.cf.zsdk.cmd.CmdBuilder;
+import org.json.JSONArray;
+import org.json.JSONObject;
 
-import java.io.File;
-import java.io.FileInputStream;
-import java.io.FileOutputStream;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.nio.charset.StandardCharsets;
+import java.text.SimpleDateFormat;
 import java.util.ArrayList;
+import java.util.Date;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
-import java.util.regex.Pattern;
+import java.util.Map;
+import java.util.Set;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 
 /**
- * Step 1 of the CF-H907 app: find out how the built-in UHF module is reached.
- *  - lists UHF/RFID apps (and exports their APK - the vendor demo carries the real SDK)
- *  - lists serial ports and probes them with both Chafon protocols at common bauds
- *  - looks for UHF power-control nodes in /sys and /proc
- *  - saves a report to Download/ to send back
+ * RFID tool for the CF-H907: scan (labels as text), verify against an
+ * Excel list, write pairs from a list, reset tags. Same rules as the Pi web app.
  */
 public class MainActivity extends Activity {
-    private TextView log;
-    private ScrollView scroll;
-    private final StringBuilder report = new StringBuilder();
-    private final Handler ui = new Handler(Looper.getMainLooper());
-    private volatile boolean busy = false;
+    // ------------------------------------------------------------ state --
+    enum Mode { IDLE, SCAN, VERIFY, WRITE, RESET }
+    private volatile Mode mode = Mode.IDLE;
+    private volatile boolean loopRunning = false;
 
-    private static final int[] BAUDS = {115200, 57600, 38400, 9600, 230400, 460800, 921600};
-    private static final Pattern PORT = Pattern.compile("tty(S|HS|MT|MSM|USB|GS|AMA|HSL|SAC|ACM)\\d+");
-    private static final Pattern UHF_NAME = Pattern.compile("(?i).*(uhf|rfid|chafon|r2000|e710|pr9200).*");
-    private static final Pattern UHF_APP = Pattern.compile("(?i).*(uhf|rfid|chafon|inventory|reader|com\\.cf\\.).*");
+    private final Uhf uhf = new Uhf();
+    private final ExecutorService worker = Executors.newSingleThreadExecutor();
+    private final Handler ui = new Handler(Looper.getMainLooper());
+    private final Object lock = new Object();
+    private SharedPreferences prefs;
+    private ToneGenerator tone;
+
+    private int readPower = 30, writePower = 10;
+
+    // scan
+    private static final class Seen { int reads; int rssi; long last; }
+    private final LinkedHashMap<String, Seen> scanTags = new LinkedHashMap<>();
+    // verify
+    private List<String> vList = new ArrayList<>();
+    private int vExpected = 2;
+    private final LinkedHashMap<String, Long> vSeen = new LinkedHashMap<>();  // epc -> last seen ms
+    private String vFilter = "all";
+    private boolean vFollow = true;
+    private final Set<String> vBeeped = new HashSet<>();
+    // write
+    private static final class Item { String v; List<String> done = new ArrayList<>(); List<String> hex = new ArrayList<>(); }
+    private List<Item> wList = new ArrayList<>();
+    private int wIdx = 0, wCopies = 2;
+    private boolean wNoDash = false;
+    private volatile boolean wWaitRemoval = false;
+    private String wPrevNorm = "";
+    private volatile String wMsg = "";
+    private volatile int wMsgColor = Color.DKGRAY;
+    // reset
+    private final Set<String> rDone = new HashSet<>();
+    private int rCount = 0;
+    private boolean rTextOnly = true;
+    private volatile String rMsg = "";
+    private final List<String> rLog = new ArrayList<>();
+
+    // -------------------------------------------------------------- views --
+    private TextView status;
+    private final List<Button> tabButtons = new ArrayList<>();
+    private final List<View> panels = new ArrayList<>();
+    private int tab = 0;
+
+    private Button scanBtn, verifyBtn, writeBtn, resetBtn;
+    private TextView scanInfo, vLatest, vSummary, wValue, wCopyInfo, wProgress, wMsgView, rCountView, rMsgView, setupInfo;
+    private LinearLayout vFilters;
+    private RowAdapter scanAdapter, vAdapter, wAdapter, rAdapter;
+    private ListView vListView, wListView;
+    private EditText vExpectedEdit, wCopiesEdit, wPowerEdit, rPowerEdit, readPowerEdit, writePowerEdit;
+    private CheckBox wNoDashBox, rTextOnlyBox, vFollowBox;
+
+    private static final int REQ_VERIFY = 11, REQ_WRITE = 12;
+    private static final int GREEN = 0xFF16A34A, ORANGE = 0xFFD97706, GRAY = 0xFF6B7280, RED = 0xFFDC2626, PURPLE = 0xFF8B5CF6, BLUE = 0xFF2563EB;
 
     @Override
     protected void onCreate(Bundle state) {
         super.onCreate(state);
-        LinearLayout root = new LinearLayout(this);
-        root.setOrientation(LinearLayout.VERTICAL);
-        root.setPadding(16, 16, 16, 16);
-
-        LinearLayout row1 = new LinearLayout(this);
-        LinearLayout row2 = new LinearLayout(this);
-        row1.addView(button("1. Apps + export APK", this::scanApps));
-        row1.addView(button("2. Probe ports", () -> probePorts(false)));
-        row2.addView(button("3. Power on + probe", () -> probePorts(true)));
-        row2.addView(button("Save report", this::saveReport));
-        root.addView(row1);
-        root.addView(row2);
-
-        log = new TextView(this);
-        log.setTypeface(Typeface.MONOSPACE);
-        log.setTextSize(11);
-        log.setTextIsSelectable(true);
-        scroll = new ScrollView(this);
-        scroll.addView(log);
-        root.addView(scroll, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
-        setContentView(root);
-
-        if (Build.VERSION.SDK_INT >= 23) {
-            requestPermissions(new String[]{"android.permission.WRITE_EXTERNAL_STORAGE", "android.permission.READ_EXTERNAL_STORAGE"}, 1);
-        }
-        say("H907 Probe 0.1  |  " + Build.MANUFACTURER + " " + Build.MODEL + " (" + Build.DEVICE + ")  Android " + Build.VERSION.RELEASE);
-        say("Close the vendor RFID app first (it may hold the serial port).");
-        say("Press 1, then 2, then 3, then Save report.\n");
-    }
-
-    private Button button(String text, Runnable action) {
-        Button b = new Button(this);
-        b.setText(text);
-        b.setAllCaps(false);
-        b.setOnClickListener(v -> runBg(action));
-        b.setLayoutParams(new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-        return b;
-    }
-
-    private void runBg(Runnable r) {
-        if (busy) { say("...busy, wait"); return; }
-        busy = true;
-        new Thread(() -> {
-            try { r.run(); } catch (Throwable t) { say("ERROR: " + t); } finally { busy = false; say("--- done ---\n"); }
-        }).start();
-    }
-
-    private void say(String s) {
-        synchronized (report) { report.append(s).append('\n'); }
-        ui.post(() -> {
-            log.append(s + "\n");
-            scroll.post(() -> scroll.fullScroll(ScrollView.FOCUS_DOWN));
+        prefs = getSharedPreferences("rfid", MODE_PRIVATE);
+        try { tone = new ToneGenerator(AudioManager.STREAM_MUSIC, 90); } catch (Throwable ignored) {}
+        loadState();
+        buildUi();
+        showTab(prefs.getInt("tab", 0));
+        status("กำลังเปิดโมดูล UHF...", GRAY);
+        worker.submit(() -> {
+            boolean ok = uhf.open();
+            ui.post(() -> {
+                status(ok ? "พร้อม · " + uhf.info : "เปิดโมดูลไม่ได้: " + uhf.error, ok ? GREEN : RED);
+                setupInfo.setText(infoText());
+            });
         });
+        ui.postDelayed(renderTick, 400);
+        if (Build.VERSION.SDK_INT >= 23) requestPermissions(new String[]{"android.permission.WRITE_EXTERNAL_STORAGE"}, 1);
     }
 
-    // ---------------------------------------------------------------- apps --
-    private void scanApps() {
-        say("== UHF/RFID apps ==");
-        PackageManager pm = getPackageManager();
-        List<ApplicationInfo> apps = pm.getInstalledApplications(0);
-        int n = 0;
-        for (ApplicationInfo ai : apps) {
-            String label = String.valueOf(pm.getApplicationLabel(ai));
-            if (ai.packageName.equals(getPackageName())) continue;
-            if (!UHF_APP.matcher(ai.packageName).matches() && !UHF_APP.matcher(label).matches()) continue;
-            n++;
-            File apk = new File(ai.sourceDir);
-            say(label + "  [" + ai.packageName + "]  " + ai.sourceDir + "  " + apk.length() / 1024 + " KB");
-            String out = copyToDownloads(apk, "uhfapp_" + ai.packageName + ".apk", "application/vnd.android.package-archive");
-            say("   export -> " + out);
+    @Override
+    protected void onResume() {
+        super.onResume();
+        IntentFilter f = new IntentFilter();
+        f.addAction("android.rfid.FUN_KEY");
+        f.addAction("android.intent.action.FUN_KEY");
+        registerReceiver(keyReceiver, f);
+    }
+
+    @Override
+    protected void onPause() {
+        super.onPause();
+        try { unregisterReceiver(keyReceiver); } catch (Throwable ignored) {}
+        stopMode();
+        saveState();
+    }
+
+    @Override
+    protected void onDestroy() {
+        super.onDestroy();
+        mode = Mode.IDLE;
+        worker.submit(uhf::close);
+        worker.shutdown();
+        if (tone != null) tone.release();
+    }
+
+    // side trigger: the vendor ROM broadcasts it; keyup of 133/134/137 = toggle
+    private final BroadcastReceiver keyReceiver = new BroadcastReceiver() {
+        @Override
+        public void onReceive(Context c, Intent i) {
+            int code = i.getIntExtra("keyCode", 0);
+            if (code == 0) code = i.getIntExtra("keycode", 0);
+            if (!i.getBooleanExtra("keydown", false) && (code == 133 || code == 134 || code == 137)) toggleCurrent();
         }
-        if (n == 0) say("(no app name matched uhf/rfid/chafon/inventory/reader)");
+    };
+
+    @Override
+    public boolean onKeyUp(int keyCode, KeyEvent event) {
+        if (keyCode == 133 || keyCode == 134 || keyCode == 137 || keyCode == 280 || keyCode == 293) { toggleCurrent(); return true; }
+        return super.onKeyUp(keyCode, event);
     }
 
-    // --------------------------------------------------------------- ports --
-    private List<File> listPorts() {
-        List<File> ports = new ArrayList<>();
-        File[] dev = new File("/dev").listFiles();
-        if (dev != null) for (File f : dev) if (PORT.matcher(f.getName()).matches()) ports.add(f);
-        return ports;
+    private void toggleCurrent() {
+        Mode want = tab == 0 ? Mode.SCAN : tab == 1 ? Mode.VERIFY : tab == 2 ? Mode.WRITE : tab == 3 ? Mode.RESET : Mode.IDLE;
+        if (want == Mode.IDLE) return;
+        if (mode == want) stopMode(); else startMode(want);
     }
 
-    private void probePorts(boolean powerOn) {
-        if (powerOn) powerOnNodes(); else listPowerNodes();
-        say("== Serial ports ==");
-        List<File> ports = listPorts();
-        List<File> usable = new ArrayList<>();
-        for (File p : ports) {
-            boolean rw = p.canRead() && p.canWrite();
-            say(String.format(Locale.US, "%-16s %s", p.getPath(), rw ? "read/write OK" : "no permission"));
-            if (rw) usable.add(p);
+    // ------------------------------------------------------------- worker --
+    private void startMode(Mode m) {
+        if (m == Mode.VERIFY && vList.isEmpty()) { toast("โหลดรายการก่อน"); return; }
+        if (m == Mode.WRITE) {
+            if (wList.isEmpty()) { toast("โหลดรายการก่อน"); return; }
+            readEdits();
+            synchronized (lock) {
+                int next = nextIdx(wIdx);
+                if (next < 0) next = nextIdx(0);
+                if (next < 0) { toast("เขียนครบทุกค่าแล้ว"); return; }
+                wIdx = next;
+            }
+            wWaitRemoval = false;
         }
-        if (usable.isEmpty()) { say("No serial port this app may open."); return; }
-        say("\n== Probing (old = UHFReader288 'reader info', new = CF SDK 'device info') ==");
-        byte[] oldCmd = oldFrame(0x21, new byte[0]);
-        byte[] newCmd = CmdBuilder.buildGetDeviceInfoCmd();
-        say("old cmd: " + hex(oldCmd, oldCmd.length));
-        say("new cmd: " + hex(newCmd, newCmd.length));
-        int hits = 0;
-        for (File p : usable) {
-            for (int baud : BAUDS) {
-                CfSerial s = null;
-                try {
-                    s = new CfSerial(p.getPath(), baud, 0);
-                    InputStream in = s.getInputStream();
-                    OutputStream out = s.getOutputStream();
-                    drain(in);
-                    out.write(oldCmd); out.flush();
-                    byte[] r1 = readFor(in, 400);
-                    drain(in);
-                    out.write(newCmd); out.flush();
-                    byte[] r2 = readFor(in, 400);
-                    boolean oldOk = r1.length >= 5 && (r1[2] & 0xFF) == 0x21;
-                    String line = String.format(Locale.US, "%s @%d  old:%s  new:%s", p.getName(), baud,
-                            r1.length == 0 ? "-" : hex(r1, Math.min(r1.length, 24)) + (oldOk ? "  <== OLD PROTOCOL" : ""),
-                            r2.length == 0 ? "-" : hex(r2, Math.min(r2.length, 24)) + "  <== NEW PROTOCOL?");
-                    if (r1.length > 0 || r2.length > 0) { hits++; say("*** " + line); }
-                } catch (Throwable t) {
-                    say(p.getName() + " @" + baud + "  open failed: " + t.getMessage());
-                    break;
-                } finally {
-                    if (s != null) try { s.closeSerial(); } catch (Throwable ignored) {}
+        if (m == Mode.RESET) readEdits();
+        mode = m;
+        beep(ToneGenerator.TONE_PROP_BEEP, 60);
+        if (!loopRunning) { loopRunning = true; worker.submit(this::loop); }
+        render();
+    }
+
+    private void stopMode() {
+        mode = Mode.IDLE;
+        saveState();
+        render();
+    }
+
+    private void loop() {
+        try {
+            if (!uhf.open()) { status("เปิดโมดูลไม่ได้: " + uhf.error, RED); mode = Mode.IDLE; return; }
+            while (mode != Mode.IDLE) {
+                switch (mode) {
+                    case SCAN:
+                    case VERIFY: readStep(); break;
+                    case WRITE: writeStep(); break;
+                    case RESET: resetStep(); break;
+                    default: break;
+                }
+            }
+        } catch (Throwable t) {
+            status("ผิดพลาด: " + t, RED);
+            mode = Mode.IDLE;
+        } finally {
+            loopRunning = false;
+            ui.post(this::render);
+        }
+    }
+
+    private void readStep() {
+        uhf.power(readPower, readPower);
+        Map<String, Uhf.Tag> tags = uhf.inventory(150);
+        long now = System.currentTimeMillis();
+        synchronized (lock) {
+            for (Uhf.Tag t : tags.values()) {
+                if (mode == Mode.SCAN) {
+                    Seen s = scanTags.get(t.epc);
+                    if (s == null) { s = new Seen(); scanTags.put(t.epc, s); }
+                    s.reads += t.reads; s.rssi = t.rssi; s.last = now;
+                } else {
+                    vSeen.remove(t.epc);       // re-insert = most recent last
+                    vSeen.put(t.epc, now);
                 }
             }
         }
-        say(hits == 0 ? "\nNo answer on any port. Try 3 (power on), or start an inventory in the vendor app, close it, and probe again."
-                      : "\n" + hits + " port/baud answered (lines with ***).");
+        if (tags.isEmpty()) sleep(30);
     }
 
-    private static byte[] readFor(InputStream in, int ms) throws Exception {
-        byte[] buf = new byte[512];
-        int n = 0;
-        long end = System.currentTimeMillis() + ms;
-        while (System.currentTimeMillis() < end && n < buf.length) {
-            int avail = in.available();
-            if (avail > 0) n += in.read(buf, n, Math.min(avail, buf.length - n));
-            else Thread.sleep(10);
+    private int nextIdx(int from) {
+        for (int i = Math.max(0, from); i < wList.size(); i++) if (wList.get(i).done.size() < wCopies) return i;
+        return -1;
+    }
+
+    private void writeStep() {
+        uhf.power(writePower, writePower);
+        Map<String, Uhf.Tag> seen = uhf.inventory(200);
+        Item cur;
+        Set<String> listNorm = new HashSet<>();
+        synchronized (lock) {
+            if (wIdx >= wList.size()) { mode = Mode.IDLE; return; }
+            cur = wList.get(wIdx);
+            for (Item it : wList) listNorm.add(Txt.norm(it.v));
         }
-        byte[] out = new byte[n];
-        System.arraycopy(buf, 0, out, 0, n);
-        return out;
-    }
-
-    private static void drain(InputStream in) throws Exception {
-        Thread.sleep(30);
-        while (in.available() > 0) in.read(new byte[in.available()]);
-    }
-
-    // UHFReader288 frame: Len Adr Cmd Data CRC16(LSB first, poly 0x8408, init 0xFFFF)
-    private static byte[] oldFrame(int cmd, byte[] data) {
-        byte[] f = new byte[5 + data.length];
-        f[0] = (byte) (4 + data.length);
-        f[1] = (byte) 0xFF;
-        f[2] = (byte) cmd;
-        System.arraycopy(data, 0, f, 3, data.length);
-        int crc = 0xFFFF;
-        for (int i = 0; i < 3 + data.length; i++) {
-            crc ^= f[i] & 0xFF;
-            for (int b = 0; b < 8; b++) crc = (crc & 1) != 0 ? (crc >> 1) ^ 0x8408 : crc >> 1;
+        if (wWaitRemoval) {
+            for (Uhf.Tag t : seen.values()) if (Txt.norm(Txt.text(t.epc)).equals(wPrevNorm)) { wmsg("✓✓ ครบแล้ว - เอาแท็กออก แล้ววางคู่ต่อไป", GREEN); sleep(150); return; }
+            wWaitRemoval = false;
         }
-        f[3 + data.length] = (byte) (crc & 0xFF);
-        f[4 + data.length] = (byte) ((crc >> 8) & 0xFF);
-        return f;
-    }
-
-    // --------------------------------------------------------- power nodes --
-    private List<File> findNodes() {
-        List<File> found = new ArrayList<>();
-        String[] roots = {"/sys/class", "/proc", "/sys/devices/platform", "/sys/bus/platform/drivers", "/dev"};
-        for (String r : roots) walk(new File(r), 0, found);
-        String[] known = {"/proc/gpiocontrol", "/sys/class/misc/mtgpio/pin", "/proc/driver/gpio", "/sys/class/gpio"};
-        for (String k : known) { File f = new File(k); if (f.exists() && !found.contains(f)) found.add(f); }
-        return found;
-    }
-
-    private void walk(File dir, int depth, List<File> out) {
-        if (depth > 3 || out.size() > 200) return;
-        File[] files = dir.listFiles();
-        if (files == null) return;
-        for (File f : files) {
-            String name = f.getName();
-            if (name.matches("\\d+") && dir.getPath().equals("/proc")) continue;  // skip process dirs
-            if (UHF_NAME.matcher(name).matches()) out.add(f);
-            if (f.isDirectory() && !isLink(f)) walk(f, depth + 1, out);
+        List<Uhf.Tag> blanks = new ArrayList<>();
+        for (Uhf.Tag t : seen.values()) {
+            String n = Txt.norm(Txt.text(t.epc));
+            if (n.isEmpty() || !listNorm.contains(n)) blanks.add(t);
         }
-    }
-
-    private static boolean isLink(File f) {
-        try { return !f.getCanonicalPath().equals(f.getAbsolutePath()); } catch (Exception e) { return true; }
-    }
-
-    private void listPowerNodes() {
-        say("== UHF-related nodes in /sys /proc /dev ==");
-        List<File> nodes = findNodes();
-        if (nodes.isEmpty()) say("(none found)");
-        for (File f : nodes) {
-            String v = "";
-            if (f.isFile() && f.canRead() && f.length() < 4096) v = "  = " + readSmall(f);
-            say((f.isDirectory() ? "[dir] " : "      ") + f.getPath() + (f.canWrite() ? "  (writable)" : "") + v);
-            if (f.isDirectory()) {
-                File[] kids = f.listFiles();
-                if (kids != null) for (File k : kids) say("        " + k.getName() + (k.canWrite() ? "  (writable)" : "") + (k.isFile() && k.canRead() ? "  = " + readSmall(k) : ""));
+        int need = wCopies - cur.done.size();
+        if (blanks.isEmpty()) {
+            if (cur.done.isEmpty()) wmsg("วางแท็กเปล่า " + need + " อัน ใกล้หัวอ่าน", Color.DKGRAY);
+            else wmsg("✓ " + cur.done.size() + "/" + wCopies + " · รออีก " + need + " แท็ก (อย่าเพิ่งเอาออก)", GREEN);
+            sleep(100);
+            return;
+        }
+        if (blanks.size() > need) {
+            wmsg("⚠ เจอแท็กเปล่า " + blanks.size() + " อัน - ให้เหลือแค่ " + need + " อัน (ลดกำลังเขียน หรือเอาอันอื่นออกห่าง)", RED);
+            beep(ToneGenerator.TONE_PROP_NACK, 150);
+            sleep(600);
+            return;
+        }
+        blanks.sort((a, b) -> b.rssi - a.rssi);
+        for (Uhf.Tag b : blanks) {
+            if (mode != Mode.WRITE) return;
+            int copyNo = cur.done.size() + 1;
+            String hex = Txt.epcFor(cur.v, copyNo, wNoDash);
+            boolean ok = uhf.writeEpc(b.epc, hex);
+            if (!ok) {
+                // ACK lost? count it only if the new EPC is now there and the old one is gone
+                Map<String, Uhf.Tag> after = uhf.inventory(150);
+                ok = after.containsKey(hex) && !after.containsKey(b.epc);
+            }
+            if (ok) {
+                synchronized (lock) { cur.done.add(b.epc); cur.hex.add(hex); }
+                saveState();
+                beep(ToneGenerator.TONE_PROP_BEEP, 70);
+                wmsg("✓ เขียนแล้ว " + cur.v + " " + cur.done.size() + "/" + wCopies, GREEN);
+            } else {
+                beep(ToneGenerator.TONE_PROP_NACK, 150);
+                wmsg("เขียนไม่ผ่าน กำลังลองใหม่ (" + uhf.error + ")", RED);
             }
         }
-        say("");
+        if (cur.done.size() >= wCopies) {
+            int next;
+            synchronized (lock) { next = nextIdx(wIdx + 1); }
+            wPrevNorm = Txt.norm(cur.v);
+            if (next < 0) {
+                mode = Mode.IDLE;
+                beep(ToneGenerator.TONE_CDMA_CONFIRM, 400);
+                wmsg("เขียนครบทุกค่าแล้ว!", GREEN);
+            } else {
+                synchronized (lock) { wIdx = next; }
+                wWaitRemoval = true;
+                beep(ToneGenerator.TONE_PROP_BEEP2, 150);
+            }
+            saveState();
+        }
     }
 
-    private void powerOnNodes() {
-        listPowerNodes();
-        say("== Trying power-on (writes '1' to writable UHF power/enable nodes) ==");
-        int n = 0;
-        for (File f : findNodes()) {
-            List<File> cands = new ArrayList<>();
-            if (f.isFile()) cands.add(f);
-            else { File[] k = f.listFiles(); if (k != null) for (File x : k) if (x.isFile()) cands.add(x); }
-            for (File c : cands) {
-                String nm = c.getName().toLowerCase(Locale.US);
-                if (!c.canWrite()) continue;
-                if (!(nm.contains("power") || nm.contains("enable") || nm.equals("en") || nm.contains("pwr") || nm.contains("uhf") || nm.contains("rfid") || nm.equals("value"))) continue;
-                try (FileOutputStream o = new FileOutputStream(c)) {
-                    o.write("1".getBytes());
-                    n++;
-                    say("wrote 1 -> " + c.getPath());
-                } catch (Throwable t) { say("write failed " + c.getPath() + ": " + t.getMessage()); }
+    private void resetStep() {
+        uhf.power(writePower, writePower);
+        Map<String, Uhf.Tag> seen = uhf.inventory(200);
+        List<Uhf.Tag> todo = new ArrayList<>();
+        for (Uhf.Tag t : seen.values()) {
+            if (rDone.contains(t.epc)) continue;
+            if (rTextOnly && Txt.text(t.epc).isEmpty()) continue;
+            todo.add(t);
+        }
+        if (todo.isEmpty()) { rMsg = "รอแท็ก..."; sleep(100); return; }
+        for (Uhf.Tag t : todo) {
+            if (mode != Mode.RESET) return;
+            String fresh = Txt.randomEpc();
+            if (uhf.writeEpc(t.epc, fresh)) {
+                synchronized (lock) {
+                    rDone.add(fresh); rCount++;
+                    rLog.add(0, time() + "  " + Txt.label(t.epc) + "  →  " + fresh);
+                }
+                rMsg = "✓ " + Txt.label(t.epc) + " → " + fresh;
+                beep(ToneGenerator.TONE_PROP_BEEP, 60);
+            } else {
+                rMsg = "รีเซ็ตไม่ผ่าน ลองใหม่ (" + uhf.error + ")";
+                beep(ToneGenerator.TONE_PROP_NACK, 150);
             }
         }
-        if (n == 0) say("(no writable power node)");
-        try { Thread.sleep(800); } catch (InterruptedException ignored) {}
-        say("");
     }
 
-    private static String readSmall(File f) {
-        try (FileInputStream in = new FileInputStream(f)) {
-            byte[] b = new byte[200];
-            int n = in.read(b);
-            return n <= 0 ? "" : new String(b, 0, n).trim().replace('\n', ' ');
-        } catch (Throwable t) { return "(unreadable)"; }
+    // ---------------------------------------------------------------- UI --
+    private void buildUi() {
+        LinearLayout root = new LinearLayout(this);
+        root.setOrientation(LinearLayout.VERTICAL);
+        root.setBackgroundColor(0xFFF3F5F8);
+
+        status = text("", 13, false);
+        status.setPadding(dp(10), dp(6), dp(10), dp(6));
+        status.setTextColor(Color.WHITE);
+        root.addView(status);
+
+        HorizontalScrollView hs = new HorizontalScrollView(this);
+        LinearLayout tabs = new LinearLayout(this);
+        String[] names = {"สแกน", "ตรวจสอบ", "เขียน", "รีเซ็ต", "ตั้งค่า"};
+        for (int i = 0; i < names.length; i++) {
+            final int idx = i;
+            Button b = button(names[i], v -> showTab(idx));
+            tabButtons.add(b);
+            tabs.addView(b);
+        }
+        hs.addView(tabs);
+        root.addView(hs);
+
+        FrameLayout content = new FrameLayout(this);
+        panels.add(buildScan());
+        panels.add(buildVerify());
+        panels.add(buildWrite());
+        panels.add(buildReset());
+        panels.add(buildSetup());
+        for (View p : panels) content.addView(p);
+        root.addView(content, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
+        setContentView(root);
     }
 
-    // -------------------------------------------------------------- output --
-    private void saveReport() {
-        String text;
-        synchronized (report) { text = report.toString(); }
-        File tmp = new File(getCacheDir(), "rfid_probe_report.txt");
-        try (FileOutputStream o = new FileOutputStream(tmp)) { o.write(text.getBytes("UTF-8")); }
-        catch (Throwable t) { say("report write failed: " + t); return; }
-        say("report -> " + copyToDownloads(tmp, "rfid_probe_report.txt", "text/plain"));
+    private void showTab(int i) {
+        if (i != tab && mode != Mode.IDLE) stopMode();
+        tab = Math.max(0, Math.min(4, i));
+        for (int k = 0; k < panels.size(); k++) {
+            panels.get(k).setVisibility(k == tab ? View.VISIBLE : View.GONE);
+            tabButtons.get(k).setBackgroundColor(k == tab ? BLUE : 0xFFE5E7EB);
+            tabButtons.get(k).setTextColor(k == tab ? Color.WHITE : Color.BLACK);
+        }
+        prefs.edit().putInt("tab", tab).apply();
+        render();
     }
 
-    /** Copies a file into the public Download folder; returns where it went or the error. */
-    private String copyToDownloads(File src, String name, String mime) {
-        try (InputStream in = new FileInputStream(src)) {
+    private LinearLayout panel() {
+        LinearLayout p = new LinearLayout(this);
+        p.setOrientation(LinearLayout.VERTICAL);
+        p.setPadding(dp(8), dp(6), dp(8), dp(6));
+        return p;
+    }
+
+    private View buildScan() {
+        LinearLayout p = panel();
+        LinearLayout r = row();
+        scanBtn = button("เริ่มสแกน", v -> { if (mode == Mode.SCAN) stopMode(); else startMode(Mode.SCAN); });
+        r.addView(scanBtn, weight());
+        r.addView(button("ล้าง", v -> { synchronized (lock) { scanTags.clear(); } render(); }), weight());
+        r.addView(button("ส่งออก CSV", v -> exportScan()), weight());
+        p.addView(r);
+        scanInfo = text("", 14, true);
+        p.addView(scanInfo);
+        scanAdapter = new RowAdapter();
+        ListView lv = new ListView(this);
+        lv.setAdapter(scanAdapter);
+        p.addView(lv, fill());
+        p.addView(text("ปุ่มยิงข้างเครื่อง = เริ่ม/หยุด", 11, false));
+        return p;
+    }
+
+    private View buildVerify() {
+        LinearLayout p = panel();
+        LinearLayout r1 = row();
+        r1.addView(button("โหลดไฟล์ (xlsx/csv)", v -> pickFile(REQ_VERIFY)), weight());
+        r1.addView(button("วางข้อความ", v -> pasteList(REQ_VERIFY)), weight());
+        p.addView(r1);
+        LinearLayout r2 = row();
+        r2.addView(text("ต้องมีกี่แท็กต่อค่า", 13, false));
+        vExpectedEdit = number(vExpected);
+        r2.addView(vExpectedEdit);
+        vFollowBox = new CheckBox(this);
+        vFollowBox.setText("เลื่อนตามล่าสุด");
+        vFollowBox.setChecked(vFollow);
+        vFollowBox.setOnCheckedChangeListener((b, c) -> vFollow = c);
+        r2.addView(vFollowBox);
+        p.addView(r2);
+        LinearLayout r3 = row();
+        verifyBtn = button("เริ่มตรวจ", v -> { readEdits(); if (mode == Mode.VERIFY) stopMode(); else startMode(Mode.VERIFY); });
+        r3.addView(verifyBtn, weight());
+        r3.addView(button("ล้างผล", v -> confirm("ล้างผลที่ตรวจไว้ทั้งหมด?", () -> { synchronized (lock) { vSeen.clear(); vBeeped.clear(); } saveState(); render(); })), weight());
+        r3.addView(button("ส่งออก", v -> exportVerify()), weight());
+        p.addView(r3);
+        vLatest = text("-", 22, true);
+        vLatest.setPadding(dp(10), dp(6), dp(10), dp(6));
+        vLatest.setBackgroundColor(Color.WHITE);
+        p.addView(vLatest);
+        HorizontalScrollView hs = new HorizontalScrollView(this);
+        vFilters = new LinearLayout(this);
+        hs.addView(vFilters);
+        p.addView(hs);
+        vSummary = text("", 12, false);
+        p.addView(vSummary);
+        vAdapter = new RowAdapter();
+        vListView = new ListView(this);
+        vListView.setAdapter(vAdapter);
+        p.addView(vListView, fill());
+        return p;
+    }
+
+    private View buildWrite() {
+        LinearLayout p = panel();
+        LinearLayout r1 = row();
+        r1.addView(button("โหลดไฟล์ (xlsx/csv)", v -> pickFile(REQ_WRITE)), weight());
+        r1.addView(button("วางข้อความ", v -> pasteList(REQ_WRITE)), weight());
+        p.addView(r1);
+        LinearLayout r2 = row();
+        r2.addView(text("แท็กต่อค่า", 13, false));
+        wCopiesEdit = number(wCopies);
+        r2.addView(wCopiesEdit);
+        r2.addView(text(" กำลังเขียน", 13, false));
+        wPowerEdit = number(writePower);
+        r2.addView(wPowerEdit);
+        r2.addView(text("dBm", 13, false));
+        p.addView(r2);
+        wNoDashBox = new CheckBox(this);
+        wNoDashBox.setText("ตัดขีด - ออก (แท็ก 96 bit / 12 ตัว)");
+        wNoDashBox.setChecked(wNoDash);
+        p.addView(wNoDashBox);
+        wValue = text("-", 28, true);
+        wValue.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
+        p.addView(wValue);
+        LinearLayout r3 = row();
+        wCopyInfo = text("", 16, true);
+        r3.addView(wCopyInfo, weight());
+        wProgress = text("", 16, true);
+        wProgress.setGravity(Gravity.END);
+        r3.addView(wProgress, weight());
+        p.addView(r3);
+        wMsgView = text("", 15, true);
+        p.addView(wMsgView);
+        LinearLayout r4 = row();
+        writeBtn = button("เริ่มเขียน", v -> { if (mode == Mode.WRITE) stopMode(); else startMode(Mode.WRITE); });
+        r4.addView(writeBtn, weight());
+        r4.addView(button("◀", v -> { synchronized (lock) { if (wIdx > 0) wIdx--; } saveState(); render(); }));
+        r4.addView(button("▶", v -> { synchronized (lock) { if (wIdx < wList.size() - 1) wIdx++; } saveState(); render(); }));
+        p.addView(r4);
+        LinearLayout r5 = row();
+        r5.addView(button("เริ่มนับใหม่", v -> confirm("เริ่มเขียนรายการนี้ใหม่ตั้งแต่ค่าแรก? (รายการยังอยู่)", () -> {
+            stopMode();
+            synchronized (lock) { for (Item it : wList) { it.done.clear(); it.hex.clear(); } wIdx = 0; }
+            wmsg("", Color.DKGRAY); saveState(); render();
+        })), weight());
+        r5.addView(button("ส่งออกผล", v -> exportWrite()), weight());
+        p.addView(r5);
+        wAdapter = new RowAdapter();
+        wListView = new ListView(this);
+        wListView.setAdapter(wAdapter);
+        wListView.setOnItemClickListener((parent, view, position, id) -> { synchronized (lock) { wIdx = position; } wWaitRemoval = false; saveState(); render(); });
+        p.addView(wListView, fill());
+        return p;
+    }
+
+    private View buildReset() {
+        LinearLayout p = panel();
+        p.addView(text("รีเซ็ตแท็ก: เขียนค่าสุ่มทับ แท็กจะกลายเป็นแท็กเปล่า เขียนใหม่ได้", 13, false));
+        LinearLayout r = row();
+        r.addView(text("กำลังเขียน", 13, false));
+        rPowerEdit = number(writePower);
+        r.addView(rPowerEdit);
+        r.addView(text("dBm", 13, false));
+        p.addView(r);
+        rTextOnlyBox = new CheckBox(this);
+        rTextOnlyBox.setText("เฉพาะแท็กที่มีข้อความ (เคยเขียนรหัสไว้)");
+        rTextOnlyBox.setChecked(rTextOnly);
+        p.addView(rTextOnlyBox);
+        p.addView(text("ตั้งกำลังต่ำไว้ - ทุกแท็กที่เข้าเงื่อนไขและอ่านถึงจะถูกรีเซ็ต", 12, false));
+        LinearLayout r2 = row();
+        resetBtn = button("เริ่มรีเซ็ต", v -> { if (mode == Mode.RESET) stopMode(); else startMode(Mode.RESET); });
+        r2.addView(resetBtn, weight());
+        rCountView = text("0", 24, true);
+        rCountView.setGravity(Gravity.END);
+        r2.addView(rCountView, weight());
+        p.addView(r2);
+        rMsgView = text("", 14, true);
+        p.addView(rMsgView);
+        rAdapter = new RowAdapter();
+        ListView lv = new ListView(this);
+        lv.setAdapter(rAdapter);
+        p.addView(lv, fill());
+        return p;
+    }
+
+    private View buildSetup() {
+        LinearLayout p = panel();
+        LinearLayout r = row();
+        r.addView(text("กำลังอ่าน (สแกน/ตรวจ)", 13, false));
+        readPowerEdit = number(readPower);
+        r.addView(readPowerEdit);
+        p.addView(r);
+        LinearLayout r2 = row();
+        r2.addView(text("กำลังเขียน/รีเซ็ต", 13, false));
+        writePowerEdit = number(writePower);
+        r2.addView(writePowerEdit);
+        p.addView(r2);
+        LinearLayout r3 = row();
+        r3.addView(button("บันทึก", v -> { readEdits(); saveState(); toast("บันทึกแล้ว"); render(); }), weight());
+        r3.addView(button("เปิดโมดูลใหม่", v -> {
+            stopMode();
+            status("กำลังเปิดโมดูลใหม่...", GRAY);
+            worker.submit(() -> {
+                uhf.close();
+                boolean ok = uhf.open();
+                ui.post(() -> { status(ok ? "พร้อม · " + uhf.info : "เปิดโมดูลไม่ได้: " + uhf.error, ok ? GREEN : RED); setupInfo.setText(infoText()); });
+            });
+        }), weight());
+        p.addView(r3);
+        setupInfo = text(infoText(), 12, false);
+        p.addView(setupInfo);
+        return p;
+    }
+
+    private String infoText() {
+        String v = "";
+        try { v = getPackageManager().getPackageInfo(getPackageName(), 0).versionName; } catch (Throwable ignored) {}
+        return "แอป " + v + "\nโมดูล: " + (uhf.isOpen() ? uhf.info : "ยังไม่เปิด " + uhf.error)
+                + "\n\nกำลังอ่าน 5-33 dBm (สแกนตะกร้าใช้สูง เช่น 30)\nกำลังเขียน ใช้ต่ำ (5-15) จะได้เขียนเฉพาะแท็กที่อยู่ใกล้หัวอ่าน"
+                + "\n\nไฟล์รายการ: Excel (.xlsx) หรือ .csv/.txt คอลัมน์ไหนก็ได้";
+    }
+
+    // ------------------------------------------------------------ render --
+    private final Runnable renderTick = new Runnable() {
+        @Override public void run() { render(); ui.postDelayed(this, 400); }
+    };
+
+    private void render() {
+        if (scanBtn == null) return;
+        scanBtn.setText(mode == Mode.SCAN ? "หยุด" : "เริ่มสแกน");
+        verifyBtn.setText(mode == Mode.VERIFY ? "หยุด" : "เริ่มตรวจ");
+        writeBtn.setText(mode == Mode.WRITE ? "หยุด" : "เริ่มเขียน");
+        resetBtn.setText(mode == Mode.RESET ? "หยุด" : "เริ่มรีเซ็ต");
+        for (Button b : new Button[]{scanBtn, verifyBtn, writeBtn, resetBtn}) b.setBackgroundColor(b.getText().equals("หยุด") ? RED : GREEN);
+        for (Button b : new Button[]{scanBtn, verifyBtn, writeBtn, resetBtn}) b.setTextColor(Color.WHITE);
+        if (tab == 0) renderScan();
+        else if (tab == 1) renderVerify();
+        else if (tab == 2) renderWrite();
+        else if (tab == 3) renderReset();
+    }
+
+    private void renderScan() {
+        // group by label: the 2 tags of a pair show as one value
+        LinkedHashMap<String, int[]> groups = new LinkedHashMap<>();   // label -> {tags, reads, bestRssi}
+        synchronized (lock) {
+            for (Map.Entry<String, Seen> e : scanTags.entrySet()) {
+                String l = Txt.label(e.getKey());
+                int[] g = groups.get(l);
+                if (g == null) { g = new int[]{0, 0, -999}; groups.put(l, g); }
+                g[0]++; g[1] += e.getValue().reads; g[2] = Math.max(g[2], e.getValue().rssi);
+            }
+        }
+        List<Row> rows = new ArrayList<>();
+        int tags = 0;
+        for (Map.Entry<String, int[]> e : groups.entrySet()) {
+            int[] g = e.getValue();
+            tags += g[0];
+            rows.add(new Row(e.getKey(), (g[0] > 1 ? g[0] + " แท็ก · " : "") + "อ่าน " + g[1] + " ครั้ง · RSSI " + g[2], Color.BLACK, false));
+        }
+        scanInfo.setText(groups.size() + " ค่า · " + tags + " แท็ก");
+        scanAdapter.set(rows);
+    }
+
+    private static final String[] V_KEYS = {"all", "ok", "short", "none", "over", "unknown"};
+    private static final String[] V_NAMES = {"ทั้งหมด", "ครบ", "ขาด", "ยังไม่เจอ", "เกิน", "ไม่อยู่ในรายการ"};
+    private static final int[] V_COLORS = {Color.BLACK, GREEN, ORANGE, GRAY, RED, PURPLE};
+
+    private static final class VRow { String v; int found; String st; List<String> epcs = new ArrayList<>(); long last; }
+
+    private List<VRow> vRows(List<VRow> unknownOut) {
+        Map<String, VRow> byNorm = new LinkedHashMap<>();
+        List<VRow> rows = new ArrayList<>();
+        synchronized (lock) {
+            for (String v : vList) { VRow r = new VRow(); r.v = v; rows.add(r); byNorm.put(Txt.norm(v), r); }
+            Map<String, VRow> unknown = new LinkedHashMap<>();
+            for (Map.Entry<String, Long> e : vSeen.entrySet()) {
+                String label = Txt.label(e.getKey());
+                String n = Txt.norm(label);
+                VRow r = byNorm.get(n);
+                if (r == null) { r = unknown.get(n); if (r == null) { r = new VRow(); r.v = label; unknown.put(n, r); } }
+                r.found++; r.epcs.add(e.getKey()); r.last = Math.max(r.last, e.getValue());
+            }
+            for (VRow r : unknown.values()) { r.st = "unknown"; unknownOut.add(r); }
+        }
+        for (VRow r : rows) r.st = r.found == 0 ? "none" : r.found < vExpected ? "short" : r.found == vExpected ? "ok" : "over";
+        return rows;
+    }
+
+    private int vColor(String st) { for (int i = 0; i < V_KEYS.length; i++) if (V_KEYS[i].equals(st)) return V_COLORS[i]; return Color.BLACK; }
+    private String vName(String st) { for (int i = 0; i < V_KEYS.length; i++) if (V_KEYS[i].equals(st)) return V_NAMES[i]; return st; }
+
+    private void renderVerify() {
+        List<VRow> unknown = new ArrayList<>();
+        List<VRow> rows = vRows(unknown);
+        int[] counts = new int[V_KEYS.length];
+        counts[0] = rows.size();
+        for (VRow r : rows) for (int i = 1; i < 5; i++) if (V_KEYS[i].equals(r.st)) counts[i]++;
+        counts[5] = unknown.size();
+        // beep when a value becomes complete, low beep for a new tag not in the list
+        for (VRow r : rows) if (r.st.equals("ok") && vBeeped.add("ok:" + r.v) && mode == Mode.VERIFY) beep(ToneGenerator.TONE_PROP_BEEP, 80);
+        for (VRow r : unknown) if (vBeeped.add("unk:" + r.v) && mode == Mode.VERIFY) beep(ToneGenerator.TONE_PROP_NACK, 150);
+
+        vFilters.removeAllViews();
+        for (int i = 0; i < V_KEYS.length; i++) {
+            final String k = V_KEYS[i];
+            Button b = button(V_NAMES[i] + " " + counts[i], v -> { vFilter = k; render(); });
+            b.setTextColor(V_COLORS[i]);
+            b.setBackgroundColor(k.equals(vFilter) ? 0xFFDBEAFE : Color.WHITE);
+            vFilters.addView(b);
+        }
+        VRow latest = null;
+        for (VRow r : rows) if (r.last > 0 && (latest == null || r.last > latest.last)) latest = r;
+        for (VRow r : unknown) if (latest == null || r.last > latest.last) latest = r;
+        if (latest != null) {
+            long ago = (System.currentTimeMillis() - latest.last) / 1000;
+            vLatest.setText(latest.v + "\n" + vName(latest.st) + "  " + latest.found + (latest.st.equals("unknown") ? "" : " / " + vExpected) + "   (" + ago + " วิ.ที่แล้ว)");
+            vLatest.setTextColor(vColor(latest.st));
+        } else { vLatest.setText(vList.isEmpty() ? "โหลดรายการก่อน" : "ยังไม่เจอแท็ก"); vLatest.setTextColor(GRAY); }
+        vSummary.setText(vList.isEmpty() ? "" : "รายการ " + vList.size() + " ค่า · ต้องมี " + vExpected + " แท็กต่อค่า");
+
+        List<VRow> show = new ArrayList<>();
+        if (vFilter.equals("all")) { show.addAll(rows); show.addAll(unknown); }
+        else if (vFilter.equals("unknown")) show.addAll(unknown);
+        else for (VRow r : rows) if (r.st.equals(vFilter)) show.add(r);
+        List<Row> out = new ArrayList<>();
+        int latestPos = -1;
+        for (int i = 0; i < show.size(); i++) {
+            VRow r = show.get(i);
+            boolean hi = r == latest;
+            if (hi) latestPos = i;
+            out.add(new Row(r.v, vName(r.st) + " · เจอ " + r.found + (r.st.equals("unknown") ? "" : " / " + vExpected), vColor(r.st), hi));
+        }
+        vAdapter.set(out);
+        if (vFollow && latestPos >= 0 && mode == Mode.VERIFY && latestPos != lastScrolled) {
+            vListView.setSelectionFromTop(latestPos, dp(40));
+            lastScrolled = latestPos;
+        }
+    }
+    private int lastScrolled = -1;
+
+    private void renderWrite() {
+        List<Row> rows = new ArrayList<>();
+        Item cur = null;
+        int doneValues = 0;
+        synchronized (lock) {
+            for (int i = 0; i < wList.size(); i++) {
+                Item it = wList.get(i);
+                boolean complete = it.done.size() >= wCopies;
+                if (complete) doneValues++;
+                if (i == wIdx) cur = it;
+                rows.add(new Row((i + 1) + ". " + label(it.v), (complete ? "✓ " : "") + it.done.size() + "/" + wCopies, complete ? GREEN : Color.BLACK, i == wIdx));
+            }
+        }
+        wAdapter.set(rows);
+        if (cur != null) {
+            wValue.setText(label(cur.v));
+            wCopyInfo.setText("แท็กที่ " + Math.min(cur.done.size() + 1, wCopies) + " จาก " + wCopies + (cur.done.size() >= wCopies ? " ✓" : ""));
+        } else { wValue.setText("-"); wCopyInfo.setText(""); }
+        wProgress.setText(doneValues + " / " + wList.size());
+        wMsgView.setText(wMsg);
+        wMsgView.setTextColor(wMsgColor);
+    }
+
+    private String label(String v) { return wNoDash ? v.replace("-", "") : v; }
+
+    private void renderReset() {
+        rCountView.setText(rCount + " อัน");
+        rMsgView.setText(rMsg);
+        List<Row> rows = new ArrayList<>();
+        synchronized (lock) { for (String s : rLog) rows.add(new Row(s, "", Color.BLACK, false)); }
+        rAdapter.set(rows);
+    }
+
+    // ------------------------------------------------------- list import --
+    private void pickFile(int req) {
+        Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+        i.addCategory(Intent.CATEGORY_OPENABLE);
+        i.setType("*/*");
+        i.putExtra(Intent.EXTRA_MIME_TYPES, new String[]{"text/*", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", "application/octet-stream", "application/vnd.ms-excel"});
+        try { startActivityForResult(i, req); } catch (Throwable t) { toast("เปิดตัวเลือกไฟล์ไม่ได้: " + t.getMessage()); }
+    }
+
+    @Override
+    protected void onActivityResult(int req, int res, Intent data) {
+        super.onActivityResult(req, res, data);
+        if (res != RESULT_OK || data == null || data.getData() == null) return;
+        Uri uri = data.getData();
+        try (InputStream in = getContentResolver().openInputStream(uri)) {
+            List<List<String>> table = Txt.readTable(in, uri.getLastPathSegment());
+            chooseColumn(table, req);
+        } catch (Throwable t) {
+            toast("อ่านไฟล์ไม่ได้: " + t.getMessage());
+        }
+    }
+
+    private void pasteList(int req) {
+        EditText e = new EditText(this);
+        e.setMinLines(6);
+        e.setGravity(Gravity.TOP);
+        e.setHint("วางรายการ บรรทัดละค่า");
+        new AlertDialog.Builder(this).setTitle("วางรายการ").setView(e)
+                .setPositiveButton("ต่อไป", (d, w) -> chooseColumn(Txt.rows(e.getText().toString()), req))
+                .setNegativeButton("ยกเลิก", null).show();
+    }
+
+    private void chooseColumn(List<List<String>> table, int req) {
+        if (table.isEmpty()) { toast("ไม่พบข้อมูลในไฟล์"); return; }
+        int cols = 0;
+        for (List<String> r : table) cols = Math.max(cols, r.size());
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setPadding(dp(16), dp(8), dp(16), 0);
+        CheckBox header = new CheckBox(this);
+        header.setText("แถวแรกเป็นหัวตาราง");
+        box.addView(header);
+        box.addView(text("เลือกคอลัมน์ที่เป็นรหัส:", 13, true));
+        RadioGroup g = new RadioGroup(this);
+        for (int c = 0; c < cols; c++) {
+            RadioButton rb = new RadioButton(this);
+            rb.setId(1000 + c);
+            String s1 = c < table.get(0).size() ? table.get(0).get(c) : "";
+            String s2 = table.size() > 1 && c < table.get(1).size() ? table.get(1).get(c) : "";
+            rb.setText("คอลัมน์ " + (char) ('A' + Math.min(c, 25)) + ":  " + s1 + (s2.isEmpty() ? "" : " / " + s2));
+            g.addView(rb);
+        }
+        g.check(1000);
+        android.widget.ScrollView sv = new android.widget.ScrollView(this);
+        sv.addView(g);
+        box.addView(sv);
+        new AlertDialog.Builder(this).setTitle(table.size() + " แถว").setView(box)
+                .setPositiveButton("ใช้รายการนี้", (d, w) -> {
+                    int col = Math.max(0, g.getCheckedRadioButtonId() - 1000);
+                    List<String> values = Txt.column(table, col, header.isChecked());
+                    List<String> bad = new ArrayList<>();
+                    for (String v : values) if (!Txt.printable(v)) bad.add(v);
+                    values.removeAll(bad);
+                    if (values.isEmpty()) { toast("คอลัมน์นี้ไม่มีค่า"); return; }
+                    if (req == REQ_VERIFY) setVerifyList(values); else setWriteList(values);
+                    toast(values.size() + " ค่า" + (bad.isEmpty() ? "" : " (ข้าม " + bad.size() + " ค่าที่มีภาษาไทย/อักษรพิเศษ)"));
+                })
+                .setNegativeButton("ยกเลิก", null).show();
+    }
+
+    private void setVerifyList(List<String> values) {
+        Runnable apply = () -> {
+            synchronized (lock) { vList = values; }
+            readEdits(); saveState(); render();
+        };
+        if (!vSeen.isEmpty()) {
+            new AlertDialog.Builder(this).setMessage("ล้างผลที่ตรวจไว้ก่อนหน้าด้วยไหม?")
+                    .setPositiveButton("ล้าง", (d, w) -> { synchronized (lock) { vSeen.clear(); vBeeped.clear(); } apply.run(); })
+                    .setNegativeButton("เก็บไว้", (d, w) -> apply.run()).show();
+        } else apply.run();
+    }
+
+    private void setWriteList(List<String> values) {
+        Runnable apply = () -> {
+            stopMode();
+            synchronized (lock) {
+                wList = new ArrayList<>();
+                for (String v : values) { Item it = new Item(); it.v = v; wList.add(it); }
+                wIdx = 0;
+            }
+            readEdits(); wmsg("", Color.DKGRAY); saveState(); render();
+        };
+        boolean progress = false;
+        for (Item it : wList) if (!it.done.isEmpty()) progress = true;
+        if (progress) confirm("แทนรายการเดิม (ความคืบหน้าเดิมจะหาย)?", apply); else apply.run();
+    }
+
+    // ------------------------------------------------------------ export --
+    private void exportScan() {
+        StringBuilder s = new StringBuilder("label,epc,reads,rssi\n");
+        synchronized (lock) { for (Map.Entry<String, Seen> e : scanTags.entrySet()) s.append(csv(Txt.text(e.getKey()))).append(',').append(e.getKey()).append(',').append(e.getValue().reads).append(',').append(e.getValue().rssi).append('\n'); }
+        save("rfid-scan", s.toString());
+    }
+
+    private void exportVerify() {
+        List<VRow> unknown = new ArrayList<>();
+        List<VRow> rows = vRows(unknown);
+        rows.addAll(unknown);
+        StringBuilder s = new StringBuilder("value,need,found,status,epc\n");
+        for (VRow r : rows) s.append(csv(r.v)).append(',').append(r.st.equals("unknown") ? "" : String.valueOf(vExpected)).append(',').append(r.found).append(',').append(vName(r.st)).append(',').append(csv(String.join(" ", r.epcs))).append('\n');
+        save("rfid-verify", s.toString());
+    }
+
+    private void exportWrite() {
+        StringBuilder s = new StringBuilder("value,tag_no,old_epc,new_epc\n");
+        synchronized (lock) {
+            for (Item it : wList) for (int i = 0; i < it.done.size(); i++)
+                s.append(csv(it.v)).append(',').append(i + 1).append(',').append(it.done.get(i)).append(',').append(i < it.hex.size() ? it.hex.get(i) : "").append('\n');
+        }
+        save("rfid-write", s.toString());
+    }
+
+    private static String csv(String v) { return "\"" + v.replace("\"", "\"\"") + "\""; }
+
+    private void save(String base, String content) {
+        String name = base + "-" + new SimpleDateFormat("yyyyMMdd-HHmm", Locale.US).format(new Date()) + ".csv";
+        byte[] data = ("﻿" + content).getBytes(StandardCharsets.UTF_8);
+        try {
             if (Build.VERSION.SDK_INT >= 29) {
                 ContentValues v = new ContentValues();
                 v.put(MediaStore.MediaColumns.DISPLAY_NAME, name);
-                v.put(MediaStore.MediaColumns.MIME_TYPE, mime);
+                v.put(MediaStore.MediaColumns.MIME_TYPE, "text/csv");
                 v.put(MediaStore.MediaColumns.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS);
                 Uri uri = getContentResolver().insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, v);
-                if (uri == null) return "failed (MediaStore)";
-                try (OutputStream out = getContentResolver().openOutputStream(uri)) { copy(in, out); }
-                return "Download/" + name;
+                try (OutputStream o = getContentResolver().openOutputStream(uri)) { o.write(data); }
+            } else {
+                java.io.File f = new java.io.File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS), name);
+                try (OutputStream o = new java.io.FileOutputStream(f)) { o.write(data); }
             }
-            File dst = new File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS), name);
-            try (OutputStream out = new FileOutputStream(dst)) { copy(in, out); }
-            return dst.getPath();
-        } catch (Throwable t) {
-            return "failed: " + t.getMessage();
+            toast("บันทึกแล้ว: Download/" + name);
+        } catch (Throwable t) { toast("บันทึกไม่ได้: " + t.getMessage()); }
+    }
+
+    // ------------------------------------------------------- persistence --
+    private void readEdits() {
+        vExpected = clamp(intOf(vExpectedEdit, vExpected), 1, 20);
+        int copies = clamp(intOf(wCopiesEdit, wCopies), 1, 10);
+        synchronized (lock) { wCopies = copies; }
+        wNoDash = wNoDashBox != null && wNoDashBox.isChecked();
+        rTextOnly = rTextOnlyBox == null || rTextOnlyBox.isChecked();
+        readPower = clamp(intOf(readPowerEdit, readPower), 5, 33);
+        int wp = writePower;
+        if (tab == 2) wp = intOf(wPowerEdit, wp);
+        else if (tab == 3) wp = intOf(rPowerEdit, wp);
+        else wp = intOf(writePowerEdit, wp);
+        writePower = clamp(wp, 5, 33);
+        syncPowerEdits();
+    }
+
+    private void syncPowerEdits() {
+        for (EditText e : new EditText[]{wPowerEdit, rPowerEdit, writePowerEdit}) if (e != null && !e.hasFocus()) e.setText(String.valueOf(writePower));
+        if (readPowerEdit != null && !readPowerEdit.hasFocus()) readPowerEdit.setText(String.valueOf(readPower));
+    }
+
+    private void saveState() {
+        try {
+            JSONObject o = new JSONObject();
+            synchronized (lock) {
+                o.put("vList", new JSONArray(vList));
+                JSONObject seen = new JSONObject();
+                for (Map.Entry<String, Long> e : vSeen.entrySet()) seen.put(e.getKey(), e.getValue());
+                o.put("vSeen", seen);
+                JSONArray w = new JSONArray();
+                for (Item it : wList) {
+                    JSONObject j = new JSONObject();
+                    j.put("v", it.v);
+                    j.put("done", new JSONArray(it.done));
+                    j.put("hex", new JSONArray(it.hex));
+                    w.put(j);
+                }
+                o.put("wList", w);
+                o.put("wIdx", wIdx);
+                o.put("wCopies", wCopies);
+            }
+            o.put("vExpected", vExpected);
+            o.put("wNoDash", wNoDash);
+            o.put("readPower", readPower);
+            o.put("writePower", writePower);
+            prefs.edit().putString("state", o.toString()).apply();
+        } catch (Throwable ignored) {}
+    }
+
+    private void loadState() {
+        try {
+            JSONObject o = new JSONObject(prefs.getString("state", "{}"));
+            JSONArray vl = o.optJSONArray("vList");
+            if (vl != null) for (int i = 0; i < vl.length(); i++) vList.add(vl.getString(i));
+            JSONObject seen = o.optJSONObject("vSeen");
+            if (seen != null) { java.util.Iterator<String> k = seen.keys(); while (k.hasNext()) { String e = k.next(); vSeen.put(e, seen.getLong(e)); } }
+            JSONArray w = o.optJSONArray("wList");
+            if (w != null) for (int i = 0; i < w.length(); i++) {
+                JSONObject j = w.getJSONObject(i);
+                Item it = new Item();
+                it.v = j.getString("v");
+                JSONArray d = j.optJSONArray("done");
+                if (d != null) for (int k = 0; k < d.length(); k++) it.done.add(d.getString(k));
+                JSONArray h = j.optJSONArray("hex");
+                if (h != null) for (int k = 0; k < h.length(); k++) it.hex.add(h.getString(k));
+                wList.add(it);
+            }
+            wIdx = o.optInt("wIdx", 0);
+            wCopies = o.optInt("wCopies", 2);
+            vExpected = o.optInt("vExpected", 2);
+            wNoDash = o.optBoolean("wNoDash", false);
+            readPower = o.optInt("readPower", 30);
+            writePower = o.optInt("writePower", 10);
+            for (VRow r : vRows(new ArrayList<>())) if ("ok".equals(r.st)) vBeeped.add("ok:" + r.v);
+        } catch (Throwable ignored) {}
+    }
+
+    // ----------------------------------------------------------- helpers --
+    private void status(String s, int color) {
+        ui.post(() -> { status.setText(s); status.setBackgroundColor(color); });
+    }
+
+    private void wmsg(String s, int color) { wMsg = s; wMsgColor = color; }
+
+    private void beep(int t, int ms) {
+        try { if (tone != null) tone.startTone(t, ms); } catch (Throwable ignored) {}
+    }
+
+    private void toast(String s) { ui.post(() -> Toast.makeText(this, s, Toast.LENGTH_LONG).show()); }
+
+    private void confirm(String msg, Runnable yes) {
+        new AlertDialog.Builder(this).setMessage(msg).setPositiveButton("ตกลง", (d, w) -> yes.run()).setNegativeButton("ยกเลิก", null).show();
+    }
+
+    private static void sleep(long ms) { try { Thread.sleep(ms); } catch (InterruptedException ignored) {} }
+    private static int clamp(int v, int lo, int hi) { return Math.max(lo, Math.min(hi, v)); }
+    private static String time() { return new SimpleDateFormat("HH:mm:ss", Locale.US).format(new Date()); }
+
+    private static int intOf(EditText e, int def) {
+        if (e == null) return def;
+        try { return Integer.parseInt(e.getText().toString().trim()); } catch (Throwable t) { return def; }
+    }
+
+    private int dp(int v) { return Math.round(v * getResources().getDisplayMetrics().density); }
+
+    private TextView text(String s, int sp, boolean bold) {
+        TextView t = new TextView(this);
+        t.setText(s);
+        t.setTextSize(sp);
+        t.setTextColor(Color.BLACK);
+        if (bold) t.setTypeface(Typeface.DEFAULT_BOLD);
+        t.setPadding(dp(4), dp(2), dp(4), dp(2));
+        return t;
+    }
+
+    private Button button(String s, View.OnClickListener l) {
+        Button b = new Button(this);
+        b.setText(s);
+        b.setAllCaps(false);
+        b.setOnClickListener(l);
+        return b;
+    }
+
+    private EditText number(int v) {
+        EditText e = new EditText(this);
+        e.setInputType(InputType.TYPE_CLASS_NUMBER);
+        e.setText(String.valueOf(v));
+        e.setMinEms(2);
+        e.setSelectAllOnFocus(true);
+        return e;
+    }
+
+    private LinearLayout row() {
+        LinearLayout r = new LinearLayout(this);
+        r.setOrientation(LinearLayout.HORIZONTAL);
+        r.setGravity(Gravity.CENTER_VERTICAL);
+        return r;
+    }
+
+    private static LinearLayout.LayoutParams weight() { return new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f); }
+    private static LinearLayout.LayoutParams fill() { return new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f); }
+
+    // ---------------------------------------------------------- list rows --
+    static final class Row {
+        final String title, sub; final int color; final boolean hi;
+        Row(String title, String sub, int color, boolean hi) { this.title = title; this.sub = sub; this.color = color; this.hi = hi; }
+    }
+
+    final class RowAdapter extends BaseAdapter {
+        private List<Row> rows = new ArrayList<>();
+        void set(List<Row> r) { rows = r; notifyDataSetChanged(); }
+        @Override public int getCount() { return rows.size(); }
+        @Override public Object getItem(int i) { return rows.get(i); }
+        @Override public long getItemId(int i) { return i; }
+        @Override public View getView(int i, View convert, ViewGroup parent) {
+            LinearLayout v = (LinearLayout) convert;
+            if (v == null) {
+                v = new LinearLayout(MainActivity.this);
+                v.setOrientation(LinearLayout.VERTICAL);
+                v.setPadding(dp(8), dp(6), dp(8), dp(6));
+                TextView a = new TextView(MainActivity.this);
+                a.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
+                a.setTextSize(15);
+                TextView b = new TextView(MainActivity.this);
+                b.setTextSize(12);
+                v.addView(a);
+                v.addView(b);
+            }
+            Row r = rows.get(i);
+            TextView a = (TextView) v.getChildAt(0), b = (TextView) v.getChildAt(1);
+            a.setText(r.title);
+            a.setTextColor(r.hi ? BLUE : Color.BLACK);
+            b.setText(r.sub);
+            b.setTextColor(r.color);
+            b.setVisibility(r.sub.isEmpty() ? View.GONE : View.VISIBLE);
+            v.setBackgroundColor(r.hi ? 0xFFDBEAFE : Color.WHITE);
+            return v;
         }
-    }
-
-    private static void copy(InputStream in, OutputStream out) throws Exception {
-        byte[] b = new byte[65536];
-        int n;
-        while ((n = in.read(b)) > 0) out.write(b, 0, n);
-    }
-
-    private static String hex(byte[] b, int n) {
-        StringBuilder s = new StringBuilder();
-        for (int i = 0; i < n; i++) s.append(String.format("%02X ", b[i] & 0xFF));
-        return s.toString().trim();
     }
 }

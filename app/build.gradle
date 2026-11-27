@@ -11,12 +11,16 @@ android {
         minSdk 26
         // 29 = Android 10 (the CF-H907): no package-visibility limits, legacy storage allowed
         targetSdk 29
-        versionCode 1
-        versionName '0.1-probe'
+        versionCode 2
+        versionName '0.2'
     }
     compileOptions {
         sourceCompatibility JavaVersion.VERSION_17
         targetCompatibility JavaVersion.VERSION_17
+    }
+    packaging {
+        // extract the vendor .so files to disk like the vendor app does
+        jniLibs { useLegacyPackaging true }
     }
     lint {
         abortOnError false
@@ -25,6 +29,7 @@ android {
 }
 
 dependencies {
-    // Chafon SDK (from the MIT-licensed chafon_h103_rfid plugin): serial/UART + command builder
-    implementation files('libs/cf-sdk-v1.0.0.aar')
+    // UHFRManager + module drivers, taken from the CF-H907's own RFID app (com.pda.uhf_g)
+    // so they match this hardware; native libs are in src/main/jniLibs
+    implementation files('libs/vendor-uhf.jar')
 }
